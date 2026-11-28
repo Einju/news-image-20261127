@@ -7,9 +7,7 @@ import math
 
 # --- PATHS ---
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-SERIF_DISPLAY_PATH = os.path.join(SCRIPT_DIR, "serif-display.txt")
-SERIF_BODY_PATH = os.path.join(SCRIPT_DIR, "serif-body.txt")
-FONT_5X7_PATH = os.path.join(SCRIPT_DIR, "font_5x7.txt")
+FONTS_BIN_PATH = os.path.join(SCRIPT_DIR, "fonts.bin")
 
 # --- COLORS ---
 BG_COLOR = (249, 246, 240)      # Warm off-white newsprint
@@ -23,12 +21,11 @@ BLUE = (41, 128, 185)
 GREEN = (39, 174, 96)
 
 # --- FONT LOADERS ---
-def load_serif_font(filepath):
+def load_serif_font(text):
     glyphs = {}
-    if not os.path.exists(filepath):
+    if not text:
         return glyphs, 0
-    with open(filepath, 'r', encoding='utf-8') as f:
-        lines = [line.strip() for line in f if line.strip()]
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
         return glyphs, 0
     header = lines[0]
@@ -60,11 +57,9 @@ def load_serif_font(filepath):
             i += 1
     return glyphs, height
 
-def load_5x7_font(filepath):
+def load_5x7_font(text):
     ns = {}
-    if os.path.exists(filepath):
-        with open(filepath, 'r', encoding='utf-8') as f:
-            exec(f.read(), ns)
+    exec(text, ns)
     return ns.get('FONT_5X7', {})
 
 # --- CANVAS & DRAWING PRIMITIVES ---
@@ -382,9 +377,16 @@ def write_png(filepath, width, height, rgb_data):
 
 # --- MAIN RENDERER ---
 def render():
-    serif_display, display_h = load_serif_font(SERIF_DISPLAY_PATH)
-    serif_body, body_h = load_serif_font(SERIF_BODY_PATH)
-    font_5x7 = load_5x7_font(FONT_5X7_PATH)
+    with open(FONTS_BIN_PATH, "rb") as f:
+        decompressed = zlib.decompress(f.read())
+    parts = decompressed.split(b"\n\x00__MAKEFUN_FONT_SEPARATOR__\x00\n")
+    body_text = parts[0].decode('utf-8')
+    display_text = parts[1].decode('utf-8')
+    font5x7_text = parts[2].decode('utf-8')
+
+    serif_display, display_h = load_serif_font(display_text)
+    serif_body, body_h = load_serif_font(body_text)
+    font_5x7 = load_5x7_font(font5x7_text)
     
     canvas = create_canvas(WIDTH, HEIGHT, BG_COLOR)
     
