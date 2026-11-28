@@ -589,7 +589,7 @@ def render():
 
     # Output path
     output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    out_path = os.path.join(output_dir, "out.png")
+    out_path = os.path.join(output_dir, "entry.png")
     write_png(out_path, WIDTH, HEIGHT, canvas)
     print("DONE")
 
