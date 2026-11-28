@@ -1,21 +1,17 @@
 #!/usr/bin/env python3
-import hashlib
 import os
-import struct
+import sys
 import zlib
-from PIL import Image, ImageDraw, ImageFont
+import struct
+import math
 
-# --- CONSTANTS & FONT PATHS ---
-WIDTH, HEIGHT = 2048, 2048
-FONT_SERIF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "DejaVuSerif-Bold.ttf")
-if not os.path.exists(FONT_SERIF):
-    FONT_SERIF = "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"
+# --- PATHS ---
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+SERIF_DISPLAY_PATH = os.path.join(SCRIPT_DIR, "serif-display.txt")
+SERIF_BODY_PATH = os.path.join(SCRIPT_DIR, "serif-body.txt")
+FONT_5X7_PATH = os.path.join(SCRIPT_DIR, "font_5x7.txt")
 
-FONT_SANS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "DejaVuSans-Bold.ttf")
-if not os.path.exists(FONT_SANS):
-    FONT_SANS = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-
-# Colors
+# --- COLORS ---
 BG_COLOR = (249, 246, 240)      # Warm off-white newsprint
 BLACK = (26, 26, 26)          # Dark ink
 RED = (192, 57, 43)           # Accent red
@@ -26,33 +22,184 @@ WHITE = (255, 255, 255)
 BLUE = (41, 128, 185)
 GREEN = (39, 174, 96)
 
-def load_fonts():
-    try:
-        font_serif_84 = ImageFont.truetype(FONT_SERIF, 84)
-        font_serif_66 = ImageFont.truetype(FONT_SERIF, 66)
-        font_serif_40 = ImageFont.truetype(FONT_SERIF, 40)
-        font_serif_36 = ImageFont.truetype(FONT_SERIF, 36)
-        font_serif_26 = ImageFont.truetype(FONT_SERIF, 26)
-        
-        font_sans_26 = ImageFont.truetype(FONT_SANS, 26)
-        font_sans_22 = ImageFont.truetype(FONT_SANS, 22)
-        font_sans_20 = ImageFont.truetype(FONT_SANS, 20)
-    except IOError:
-        # Fallback to default if needed, though DejaVu is expected
-        font_serif_84 = font_serif_66 = font_serif_40 = font_serif_36 = font_serif_26 = ImageFont.load_default()
-        font_sans_26 = font_sans_22 = font_sans_20 = ImageFont.load_default()
-    return {
-        'serif_84': font_serif_84,
-        'serif_66': font_serif_66,
-        'serif_40': font_serif_40,
-        'serif_36': font_serif_36,
-        'serif_26': font_serif_26,
-        'sans_26': font_sans_26,
-        'sans_22': font_sans_22,
-        'sans_20': font_sans_20,
-    }
+# --- FONT LOADERS ---
+def load_serif_font(filepath):
+    glyphs = {}
+    if not os.path.exists(filepath):
+        return glyphs, 0
+    with open(filepath, 'r', encoding='utf-8') as f:
+        lines = [line.strip() for line in f if line.strip()]
+    if not lines:
+        return glyphs, 0
+    header = lines[0]
+    height = int(header.split()[-1])
+    
+    i = 1
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("GLYPH"):
+            parts = line.split()
+            width_idx = parts.index("WIDTH")
+            char_parts = parts[1:width_idx]
+            char = " ".join(char_parts)
+            if char == "SPACE":
+                char = " "
+            elif len(char) >= 2 and char.startswith('"') and char.endswith('"'):
+                char = char[1:-1]
+            elif char == '""':
+                char = '"'
+            
+            width = int(parts[width_idx + 1])
+            i += 1
+            rows = []
+            while i < len(lines) and not lines[i].startswith("GLYPH"):
+                rows.append(lines[i])
+                i += 1
+            glyphs[char] = (width, height, rows)
+        else:
+            i += 1
+    return glyphs, height
 
-def wrap_text(draw, text, font, max_w):
+def load_5x7_font(filepath):
+    ns = {}
+    if os.path.exists(filepath):
+        with open(filepath, 'r', encoding='utf-8') as f:
+            exec(f.read(), ns)
+    return ns.get('FONT_5X7', {})
+
+# --- CANVAS & DRAWING PRIMITIVES ---
+WIDTH, HEIGHT = 1024, 1024
+
+def create_canvas(w, h, color):
+    r, g, b = color
+    data = bytearray(w * h * 3)
+    for i in range(0, len(data), 3):
+        data[i] = r
+        data[i+1] = g
+        data[i+2] = b
+    return data
+
+def set_pixel(canvas, img_w, img_h, x, y, color):
+    if 0 <= x < img_w and 0 <= y < img_h:
+        idx = (y * img_w + x) * 3
+        canvas[idx] = color[0]
+        canvas[idx+1] = color[1]
+        canvas[idx+2] = color[2]
+
+def draw_rect(canvas, img_w, img_h, x0, y0, x1, y1, color):
+    x0 = max(0, min(img_w, x0))
+    x1 = max(0, min(img_w, x1))
+    y0 = max(0, min(img_h, y0))
+    y1 = max(0, min(img_h, y1))
+    r, g, b = color
+    for y in range(y0, y1):
+        row_base = y * img_w * 3
+        for x in range(x0, x1):
+            idx = row_base + x * 3
+            canvas[idx] = r
+            canvas[idx+1] = g
+            canvas[idx+2] = b
+
+def draw_line(canvas, img_w, img_h, x0, y0, x1, y1, color, thickness=1):
+    dx = abs(x1 - x0)
+    dy = abs(y1 - y0)
+    sx = 1 if x0 < x1 else -1
+    sy = 1 if y0 < y1 else -1
+    err = dx - dy
+    x, y = x0, y0
+    r, g, b = color
+    while True:
+        for wx in range(max(0, x - thickness // 2), min(img_w, x + (thickness + 1) // 2)):
+            for wy in range(max(0, y - thickness // 2), min(img_h, y + (thickness + 1) // 2)):
+                idx = (wy * img_w + wx) * 3
+                canvas[idx] = r
+                canvas[idx+1] = g
+                canvas[idx+2] = b
+        if x == x1 and y == y1:
+            break
+        e2 = 2 * err
+        if e2 > -dy:
+            err -= dy
+            x += sx
+        if e2 < dx:
+            err += dx
+            y += sy
+
+def draw_circle(canvas, img_w, img_h, cx, cy, r, color):
+    rc, gc, bc = color
+    for y in range(cy - r, cy + r + 1):
+        for x in range(cx - r, cx + r + 1):
+            if 0 <= x < img_w and 0 <= y < img_h:
+                if (x - cx)**2 + (y - cy)**2 <= r**2:
+                    idx = (y * img_w + x) * 3
+                    canvas[idx] = rc
+                    canvas[idx+1] = gc
+                    canvas[idx+2] = bc
+
+# --- FONT RENDERING ---
+def get_glyph_pixel(glyph_data, r, c):
+    width, height, rows = glyph_data
+    if r < 0 or r >= height or c < 0 or c >= width:
+        return False
+    if r >= len(rows):
+        return False
+    row_str = rows[r]
+    if not row_str:
+        return False
+    try:
+        val = int(row_str, 16)
+    except ValueError:
+        return False
+    total_bits = len(row_str) * 4
+    bit_idx = total_bits - 1 - c
+    if bit_idx < 0 or bit_idx >= total_bits:
+        return False
+    return (val >> bit_idx) & 1 == 1
+
+def draw_serif_char(canvas, img_w, img_h, ch, x, y, glyphs, scale=1, spacing=1, color=(0,0,0)):
+    if ch not in glyphs:
+        ch = '?' if '?' in glyphs else ' '
+    if ch not in glyphs:
+        return 0
+    width, height, rows = glyphs[ch]
+    rc, gc, bc = color
+    for r in range(height):
+        for c in range(width):
+            if get_glyph_pixel(glyphs[ch], r, c):
+                for sy in range(scale):
+                    for sx in range(scale):
+                        px = x + c * scale + sx
+                        py = y + r * scale + sy
+                        set_pixel(canvas, img_w, img_h, px, py, (rc, gc, bc))
+    return width * scale + spacing * scale
+
+def draw_serif_text(canvas, img_w, img_h, text, x, y, glyphs, scale=1, spacing=1, color=(0,0,0)):
+    cur_x = x
+    for ch in text:
+        if ch == '\n':
+            continue
+        char_w = draw_serif_char(canvas, img_w, img_h, ch, cur_x, y, glyphs, scale, spacing, color)
+        cur_x += char_w
+    return cur_x - x
+
+def measure_serif_width(text, glyphs, scale=1, spacing=1):
+    w = 0
+    for ch in text:
+        if ch in glyphs:
+            gw = glyphs[ch][0]
+            w += gw * scale + spacing * scale
+        elif ch == ' ':
+            if ' ' in glyphs:
+                w += glyphs[' '][0] * scale + spacing * scale
+            else:
+                w += 15 * scale + spacing * scale
+        else:
+            w += 15 * scale + spacing * scale
+    if text and w > 0:
+        w -= spacing * scale
+    return w
+
+def wrap_text_serif(text, glyphs, max_w, scale=1, spacing=1):
     paragraphs = text.split('\n')
     all_lines = []
     for para in paragraphs:
@@ -61,12 +208,7 @@ def wrap_text(draw, text, font, max_w):
         current_line = []
         for word in words:
             test_line = ' '.join(current_line + [word])
-            # Use getlength if available, otherwise textbbox
-            if hasattr(font, 'getlength'):
-                w = font.getlength(test_line)
-            else:
-                bbox = draw.textbbox((0, 0), test_line, font=font)
-                w = bbox[2] - bbox[0]
+            w = measure_serif_width(test_line, glyphs, scale, spacing)
             if w <= max_w or not current_line:
                 current_line.append(word)
             else:
@@ -77,269 +219,377 @@ def wrap_text(draw, text, font, max_w):
         all_lines.extend(lines)
     return all_lines
 
-def draw_wrapped_text(draw, text, x, y, font, fill, max_w, line_spacing=6):
-    lines = wrap_text(draw, text, font, max_w)
+def draw_wrapped_serif(canvas, img_w, img_h, text, x, y, glyphs, color, max_w, scale=1, spacing=1, line_spacing=4, font_height=40):
+    lines = wrap_text_serif(text, glyphs, max_w, scale, spacing)
+    line_h = font_height * scale
     cur_y = y
-    # Get font height
-    sample_bbox = draw.textbbox((0, 0), "Ag", font=font)
-    font_h = sample_bbox[3] - sample_bbox[1]
     for line in lines:
-        draw.text((x, cur_y), line, font=font, fill=fill)
-        cur_y += font_h + line_spacing
+        draw_serif_text(canvas, img_w, img_h, line, x, cur_y, glyphs, scale, spacing, color)
+        cur_y += line_h + line_spacing
+    return cur_y - y
+
+# --- 5X7 FONT RENDERING ---
+def sanitize_5x7(text, font_5x7=None):
+    if not text:
+        return ""
+    text = text.replace('–', '-').replace('—', '-').upper()
+    if font_5x7 is not None:
+        cleaned = []
+        for ch in text:
+            if ch in font_5x7 or ch == '\n' or ch == ' ':
+                cleaned.append(ch)
+            else:
+                cleaned.append('?' if '?' in font_5x7 else ' ')
+        return "".join(cleaned)
+    return text
+
+def draw_5x7_char(canvas, img_w, img_h, ch, x, y, font_5x7, scale=1, spacing=1, color=(0,0,0), bold=False):
+    ch = ch.upper()
+    if ch not in font_5x7:
+        ch = '?' if '?' in font_5x7 else ' '
+    if ch not in font_5x7:
+        return 5 * scale + spacing * scale
+    glyph = font_5x7[ch]
+    rc, gc, bc = color
+    offsets = [0]
+    if bold:
+        offsets = [0, 1]
+    for offset in offsets:
+        for r, row_str in enumerate(glyph):
+            for c, bit in enumerate(row_str):
+                if bit == '1':
+                    for sy in range(scale):
+                        for sx in range(scale):
+                            px = x + offset * scale + c * scale + sx
+                            py = y + r * scale + sy
+                            set_pixel(canvas, img_w, img_h, px, py, (rc, gc, bc))
+    return 5 * scale + spacing * scale
+
+def draw_5x7_text(canvas, img_w, img_h, text, x, y, font_5x7, scale=1, spacing=1, color=(0,0,0), bold=False):
+    text = sanitize_5x7(text, font_5x7)
+    cur_x = x
+    for ch in text:
+        if ch == '\n':
+            continue
+        char_w = draw_5x7_char(canvas, img_w, img_h, ch, cur_x, y, font_5x7, scale, spacing, color, bold)
+        cur_x += char_w
+    return cur_x - x
+
+def measure_5x7_width(text, scale=1, spacing=1, font_5x7=None):
+    text = sanitize_5x7(text, font_5x7)
+    return len(text.replace('\n', '')) * (5 * scale + spacing * scale)
+
+def wrap_text_5x7(text, max_w, scale=1, spacing=1, font_5x7=None):
+    text = sanitize_5x7(text, font_5x7)
+    paragraphs = text.split('\n')
+    all_lines = []
+    for para in paragraphs:
+        words = para.split(' ')
+        lines = []
+        current_line = []
+        for word in words:
+            test_line = ' '.join(current_line + [word])
+            w = measure_5x7_width(test_line, scale, spacing, font_5x7)
+            if w <= max_w or not current_line:
+                current_line.append(word)
+            else:
+                lines.append(' '.join(current_line))
+                current_line = [word]
+        if current_line:
+            lines.append(' '.join(current_line))
+        all_lines.extend(lines)
+    return all_lines
+
+def draw_wrapped_5x7(canvas, img_w, img_h, text, x, y, font_5x7, color, max_w, scale=1, spacing=1, line_spacing=3, bold=False):
+    lines = wrap_text_5x7(text, max_w, scale, spacing, font_5x7)
+    line_h = 7 * scale
+    cur_y = y
+    for line in lines:
+        draw_5x7_text(canvas, img_w, img_h, line, x, cur_y, font_5x7, scale, spacing, color, bold)
+        cur_y += line_h + line_spacing
     return cur_y - y
 
 # --- ILLUSTRATION DRAWING HELPERS ---
-def draw_illustration_tanker(draw, x, y, w, h):
-    # Tanker at sea
-    draw.rectangle([x, y, x+w, y+h], fill=(230, 235, 245))
-    # Wavy sea
-    draw.rectangle([x, y+h-36, x+w, y+h], fill=BLUE)
-    for wx in range(x+10, x+w-20, 30):
-        draw.line([wx, y+h-36, wx+16, y+h-36], fill=WHITE, width=4)
-    # Hull
-    draw.rectangle([x+30, y+h-96, x+w-30, y+h-44], fill=(50, 50, 60))
-    # Containers on deck
-    for cx_off in range(x+50, x+w-50, 36):
-        draw.rectangle([cx_off, y+h-130, cx_off+28, y+h-96], fill=RED)
-    # Superstructure / bridge
-    draw.rectangle([x+w//2 - 24, y+h-156, x+w//2 + 24, y+h-130], fill=(200, 200, 200))
-    # Smoke / explosion
-    draw.ellipse([x+w//2 - 20, y+h-146, x+w//2 + 20, y+h-106], fill=RED)
-    draw.ellipse([x+w//2 - 10, y+h-136, x+w//2 + 10, y+h-116], fill=(255, 255, 0))
+def draw_illustration_tanker(canvas, w_img, h_img, x, y, w, h):
+    draw_rect(canvas, w_img, h_img, x, y, x+w, y+h, (230, 235, 245))
+    draw_rect(canvas, w_img, h_img, x, y+h-16, x+w, y+h, BLUE)
+    for wx in range(x+6, x+w-12, 18):
+        draw_line(canvas, w_img, h_img, wx, y+h-8, wx+8, y+h-8, WHITE, thickness=2)
+    draw_rect(canvas, w_img, h_img, x+15, y+h-44, x+w-15, y+h-18, (50, 50, 60))
+    for cx_off in range(x+25, x+w-25, 20):
+        draw_rect(canvas, w_img, h_img, cx_off, y+h-56, cx_off+16, y+h-44, RED)
+    draw_rect(canvas, w_img, h_img, x+w//2 - 10, y+h-66, x+w//2 + 10, y+h-56, (200, 200, 200))
+    draw_circle(canvas, w_img, h_img, x+w//2, y+h-60, 8, RED)
 
-def draw_illustration_server(draw, x, y, w, h):
-    draw.rectangle([x, y, x+w, y+h], fill=(240, 242, 245))
-    for ry in [y+24, y+76, y+128]:
-        draw.rectangle([x+30, ry, x+w-30, ry+40], fill=(40, 45, 55))
-        for lx in range(x+50, x+w-60, 20):
-            draw.ellipse([lx-4, ry+16, lx+4, ry+24], fill=GREEN)
-        draw.ellipse([x+w-44, ry+16, x+w-36, ry+24], fill=RED)
-    # Warning icon
-    draw.ellipse([x+w//2 - 32, y+h//2 - 32, x+w//2 + 32, y+h//2 + 32], fill=RED)
-    draw.text((x+w//2 - 10, y+h//2 - 22), "!", fill=WHITE, font=ImageFont.truetype(FONT_SANS, 48))
+def draw_illustration_server(canvas, w_img, h_img, x, y, w, h):
+    draw_rect(canvas, w_img, h_img, x, y, x+w, y+h, (240, 242, 245))
+    for ry in [y+8, y+28, y+48]:
+        draw_rect(canvas, w_img, h_img, x+12, ry, x+w-12, ry+16, (40, 45, 55))
+        for lx in range(x+20, x+w-24, 12):
+            draw_circle(canvas, w_img, h_img, lx, ry+8, 2, GREEN)
+        draw_circle(canvas, w_img, h_img, x+w-18, ry+8, 2, RED)
+    draw_circle(canvas, w_img, h_img, x+w//2, y+h//2, 12, RED)
+    draw_line(canvas, w_img, h_img, x+w//2, y+h//2 - 6, x+w//2, y+h//2 + 2, WHITE, thickness=2)
 
-def draw_illustration_parliament(draw, x, y, w, h):
-    draw.rectangle([x, y, x+w, y+h], fill=(245, 245, 240))
-    cx, cy = x + w//2, y + h - 16
-    r = w // 2 - 24
-    for i in range(65):
-        angle = math.pi * (i / 64.0)
+def draw_illustration_parliament(canvas, w_img, h_img, x, y, w, h):
+    draw_rect(canvas, w_img, h_img, x, y, x+w, y+h, (245, 245, 240))
+    cx, cy = x + w//2, y + h - 6
+    r = w // 2 - 10
+    for i in range(55):
+        angle = math.pi * (i / 54.0)
         sx = int(cx - r * math.cos(angle))
-        sy = int(cy - (r * 0.75) * math.sin(angle))
-        draw.ellipse([sx-3, sy-3, sx+3, sy+3], fill=RED)
-    for i in range(58):
-        angle = math.pi * (i / 57.0)
-        sx = int(cx - (r - 20) * math.cos(angle))
-        sy = int(cy - ((r - 20) * 0.75) * math.sin(angle))
-        draw.ellipse([sx-3, sy-3, sx+3, sy+3], fill=BLUE)
+        sy = int(cy - (r * 0.7) * math.sin(angle))
+        draw_circle(canvas, w_img, h_img, sx, sy, 2, RED)
+    for i in range(48):
+        angle = math.pi * (i / 47.0)
+        sx = int(cx - (r - 8) * math.cos(angle))
+        sy = int(cy - ((r - 8) * 0.7) * math.sin(angle))
+        draw_circle(canvas, w_img, h_img, sx, sy, 2, BLUE)
 
-import math
+# --- PNG WRITER ---
+def crc32(data):
+    return zlib.crc32(data) & 0xffffffff
 
-def render_newspaper():
-    img = Image.new("RGB", (WIDTH, HEIGHT), BG_COLOR)
-    draw = ImageDraw.Draw(img)
-    fonts = load_fonts()
+def write_png(filepath, width, height, rgb_data):
+    scanline_len = width * 3 + 1
+    raw_scanlines = bytearray(scanline_len * height)
+    for y in range(height):
+        row_offset_src = y * width * 3
+        row_offset_dest = y * scanline_len
+        raw_scanlines[row_offset_dest] = 0
+        raw_scanlines[row_offset_dest+1 : row_offset_dest+scanline_len] = rgb_data[row_offset_src : row_offset_src + width * 3]
+    
+    compressed = zlib.compress(raw_scanlines, level=6)
+    
+    chunks = []
+    ihdr_data = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    chunks.append(b"IHDR" + ihdr_data)
+    chunks.append(b"IDAT" + compressed)
+    chunks.append(b"IEND" + b"")
+    
+    os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
+    with open(filepath, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n")
+        for cdata in chunks:
+            ctype = cdata[:4]
+            cpayload = cdata[4:]
+            length = len(cpayload)
+            f.write(struct.pack(">I", length))
+            f.write(ctype)
+            f.write(cpayload)
+            crc = crc32(ctype + cpayload)
+            f.write(struct.pack(">I", crc))
 
-    # 1. Top bar
-    draw.rectangle([0, 0, WIDTH, 56], fill=NAVY)
-    draw.text((24, 16), "THE DAY'S NEWS, WORLDWIDE", font=fonts['sans_22'], fill=WHITE)
-    tr_text = "36 STORIES - 10 REGIONS - FRIDAY 27 NOV 2026"
-    tr_w = fonts['sans_22'].getlength(tr_text) if hasattr(fonts['sans_22'], 'getlength') else 500
-    draw.text((WIDTH - 16 - tr_w, 16), tr_text, font=fonts['sans_22'], fill=WHITE)
+# --- MAIN RENDERER ---
+def render():
+    serif_display, display_h = load_serif_font(SERIF_DISPLAY_PATH)
+    serif_body, body_h = load_serif_font(SERIF_BODY_PATH)
+    font_5x7 = load_5x7_font(FONT_5X7_PATH)
+    
+    canvas = create_canvas(WIDTH, HEIGHT, BG_COLOR)
+    
+    # 1. Top bar (y: 0 to 28)
+    draw_rect(canvas, WIDTH, HEIGHT, 0, 0, WIDTH, 28, NAVY)
+    draw_5x7_text(canvas, WIDTH, HEIGHT, "THE DAY'S NEWS, WORLDWIDE", 12, 8, font_5x7, scale=2, spacing=1, color=WHITE, bold=False)
+    tr_text = "36 STORIES - 10 REGIONS - FRI 27 NOV 2026"
+    tr_w = measure_5x7_width(tr_text, scale=2, spacing=1, font_5x7=font_5x7)
+    draw_5x7_text(canvas, WIDTH, HEIGHT, tr_text, WIDTH - 12 - tr_w, 8, font_5x7, scale=2, spacing=1, color=WHITE, bold=False)
 
-    # 2. Masthead
-    draw.rectangle([0, 56, WIDTH, 170], fill=BG_COLOR)
-    # Masthead text with at least 16px margin on the right
-    draw.text((32, 72), "Friday 27 November 2026", font=fonts['serif_84'], fill=BLACK)
+    # 2. Masthead (y: 28 to 88)
+    draw_rect(canvas, WIDTH, HEIGHT, 0, 28, WIDTH, 88, BG_COLOR)
+    draw_serif_text(canvas, WIDTH, HEIGHT, "Friday 27 November 2026", 16, 36, serif_display, scale=1, spacing=1, color=BLACK)
 
-    # Subhead red line
-    draw.rectangle([0, 170, WIDTH, 216], fill=RED)
-    draw.text((24, 184), "TOP STORIES: US STRIKES BLOCKADE RUNNER IN GULF  -  USAF CLOUD ONE BREACHED  -  NZ ELECTION DEADLOCK: 65 OF 130", font=fonts['sans_20'], fill=WHITE)
+    # 3. Subhead red strip (y: 88 to 112)
+    draw_rect(canvas, WIDTH, HEIGHT, 0, 88, WIDTH, 112, RED)
+    subhead_text = "TOP: US STRIKES GULF - CLOUD BREACH - NZ ELECTION 65/130"
+    draw_5x7_text(canvas, WIDTH, HEIGHT, subhead_text, 12, 94, font_5x7, scale=2, spacing=1, color=WHITE, bold=False)
 
-    # 3. Region pills bar
-    draw.rectangle([0, 216, WIDTH, 268], fill=LIGHT_GRAY)
-    regions_text = "REGIONS: EUROPE (7)  -  MIDDLE EAST (6)  -  AFRICA (3)  -  SOUTH ASIA (2)  -  EAST ASIA (4)  -  SE ASIA (1)  -  OCEANIA (3)  -  N. AMERICA (4)  -  LATIN AMERICA (3)  -  WORLD (3)"
-    draw.text((24, 230), regions_text, font=fonts['sans_20'], fill=BLACK)
-    draw.line([0, 268, WIDTH, 268], fill=BLACK, width=2)
+    # 4. Region pills bar (y: 112 to 136)
+    draw_rect(canvas, WIDTH, HEIGHT, 0, 112, WIDTH, 136, LIGHT_GRAY)
+    regions_text = "REGIONS: EUR(7) ME(6) AF(3) S.ASIA(2) E.ASIA(4) SE(1) OCE(3) N.AM(4) LAT(3) WLD(3)"
+    draw_5x7_text(canvas, WIDTH, HEIGHT, regions_text, 12, 118, font_5x7, scale=2, spacing=1, color=BLACK, bold=False)
+    draw_line(canvas, WIDTH, HEIGHT, 0, 136, WIDTH, 136, BLACK, thickness=2)
 
-    # 4. Dark UTC Timeline Strip
-    draw.rectangle([0, 268, WIDTH, 324], fill=NAVY)
-    timeline_text = "UTC TIMELINE: 00:20 Lula | 05:04 NZ Final | 07:00 China Close | 09:33 India Rescue | 11:49 Niger | 14:00 Cloud One | 17:57 Pacific Archer | 18:00 Wall St"
-    draw.text((24, 284), timeline_text, font=fonts['sans_20'], fill=WHITE)
-    draw.line([0, 324, WIDTH, 324], fill=BLACK, width=2)
+    # 5. Dark UTC Timeline Strip (y: 136 to 160)
+    draw_rect(canvas, WIDTH, HEIGHT, 0, 136, WIDTH, 160, NAVY)
+    timeline_text = "TIMELINE: 00:20 LULA | 05:04 NZ | 07:00 CHINA | 09:33 INDIA | 14:00 CLOUD"
+    draw_5x7_text(canvas, WIDTH, HEIGHT, timeline_text, 12, 142, font_5x7, scale=2, spacing=0, color=WHITE, bold=False)
+    draw_line(canvas, WIDTH, HEIGHT, 0, 160, WIDTH, 160, BLACK, thickness=2)
 
-    # 5. Three Large Hero Cards (y: 330 to 910)
-    # Hero 1 (x: 24 to 672)
-    draw.rectangle([24, 330, 672, 910], fill=WHITE)
-    draw.rectangle([24, 330, 672, 376], fill=RED)
-    draw.text((36, 342), "H1 - MIDDLE EAST - OFFICIAL", font=fonts['sans_22'], fill=WHITE)
-    draw_illustration_tanker(draw, 40, 384, 616, 160)
-    h1_h_h = draw_wrapped_text(draw, "US DISABLES SHIP IN GULF", 36, 556, fonts['serif_66'], BLACK, 620, line_spacing=4)
-    h1_body = "US aircraft disabled M/V Pacific Archer in Gulf; crew safe."
-    h1_body_y = 556 + h1_h_h + 6
-    h1_body_h = draw_wrapped_text(draw, h1_body, 36, h1_body_y, fonts['serif_40'], BLACK, 620, line_spacing=4)
-    h1_why_y = h1_body_y + h1_body_h + 12
-    draw.text((36, h1_why_y), "WHY IT MATTERS: Hormuz tensions rise.", font=fonts['sans_20'], fill=NAVY)
-    h1_source_y = h1_why_y + 32
-    draw.text((36, h1_source_y), "SOURCE: CENTCOM / REUTERS", font=fonts['sans_20'], fill=GRAY)
-
-    # Hero 2 (x: 696 to 1344)
-    draw.rectangle([696, 330, 1344, 910], fill=WHITE)
-    draw.rectangle([696, 330, 1344, 376], fill=NAVY)
-    draw.text((708, 342), "H2 - NORTH AMERICA - CLAIM", font=fonts['sans_22'], fill=WHITE)
-    draw_illustration_server(draw, 712, 384, 616, 160)
-    h2_h_h = draw_wrapped_text(draw, "USAF CLOUD BREACHED", 708, 556, fonts['serif_66'], BLACK, 620, line_spacing=4)
-    h2_body = "Hackers breached USAF Cloud One via software flaw; theft unconfirmed."
-    h2_body_y = 556 + h2_h_h + 6
-    h2_body_h = draw_wrapped_text(draw, h2_body, 708, h2_body_y, fonts['serif_40'], BLACK, 620, line_spacing=4)
-    h2_why_y = h2_body_y + h2_body_h + 12
-    draw.text((708, h2_why_y), "WHY IT MATTERS: Exposes military logistics.", font=fonts['sans_20'], fill=NAVY)
-    h2_source_y = h2_why_y + 32
-    draw.text((708, h2_source_y), "SOURCE: REUTERS EXCLUSIVE", font=fonts['sans_20'], fill=GRAY)
-
-    # Hero 3 (x: 1368 to 2024)
-    draw.rectangle([1368, 330, 2024, 910], fill=WHITE)
-    draw.rectangle([1368, 330, 2024, 376], fill=GREEN)
-    draw.text((1380, 342), "H3 - OCEANIA - OFFICIAL", font=fonts['sans_22'], fill=WHITE)
-    draw_illustration_parliament(draw, 1384, 384, 616, 160)
-    h3_h_h = draw_wrapped_text(draw, "NZ ELECTION: 65 OF 130", 1380, 556, fonts['serif_66'], BLACK, 620, line_spacing=4)
-    h3_body = "Centre-right wins 65 seats, one short of 66."
-    h3_body_y = 556 + h3_h_h + 6
-    h3_body_h = draw_wrapped_text(draw, h3_body, 1380, h3_body_y, fonts['serif_40'], BLACK, 620, line_spacing=4)
-    h3_why_y = h3_body_y + h3_body_h + 12
-    draw.text((1380, h3_why_y), "WHY IT MATTERS: Kingmaker decides government.", font=fonts['sans_20'], fill=NAVY)
-    h3_source_y = h3_why_y + 32
-    draw.text((1380, h3_source_y), "SOURCE: AP / REUTERS", font=fonts['sans_20'], fill=GRAY)
-
-    # Divider
-    draw.rectangle([24, 924, WIDTH-24, 932], fill=BLACK)
-
-    # 6. Mids Section (Items 4 to 16)
-    draw.rectangle([24, 940, WIDTH-24, 984], fill=LIGHT_GRAY)
-    draw.text((40, 952), "MAJOR STORIES & MARKETS (ITEMS 4 TO 16)", font=fonts['sans_22'], fill=BLACK)
-
-    mids_data = [
-        ("4. EAST ASIA - OFFICIAL", "China Stocks +4.2%: CSI 300 best day since 2024 after State Council pledge."),
-        ("5. EUROPE - REPORTED", "Russia Drones: 155 launched, 110 downed, power out in 6 regions."),
-        ("6. EUROPE - OFFICIAL", "Germany Budget: EUR556bn budget for 2027 passes (317-260 vote)."),
-        ("7. AFRICA - OFFICIAL", "Kenya Cult Conviction: Starvation pastor Paul Mackenzie guilty in 123 deaths."),
-        ("8. N. AMERICA - OFFICIAL", "Canada Bill 21: Supreme Court upholds Quebec public servant symbols ban."),
-        ("9. WORLD - OFFICIAL", "UN Hunger Hotspots: 16 hotspots face worsening food insecurity & famine risk."),
-        ("10. MIDDLE EAST - CLAIM", "Hormuz Mine Claim: IRGC navy claims tanker blew up on unauthorised route."),
-        ("11. ASIA - OFFICIAL", "Malinin World Record: Skates historic 114.81 short programme at NHK Trophy."),
-        ("12. SE ASIA - OFFICIAL", "Indonesia Mine Search: Search for 14 trapped miners in Bogor called off."),
-        ("13. MIDDLE EAST - REPORTED", "Gaza Clinic Strike: Strike on MSF clinic kills 2 staff; IDF cites Hamas."),
-        ("14. N. AMERICA - OFFICIAL", "Wall St Best Week: S&P 500 caps best week in 19 months (+1.6%)."),
-        ("15. LATIN AMERICA - OFFICIAL", "Brazil Jobless Low: Unemployment rate matches record low at 5.1%."),
-        ("16. SOUTH ASIA - OFFICIAL", "India Parliament: Cabinet backs 50% larger Lok Sabha.")
+    # 6. Three Large Hero Cards (y: 164 to 444)
+    heroes = [
+        {
+            "x": 12, "w": 324, "banner_color": RED,
+            "banner": "H1 - MIDDLE EAST - OFFICIAL",
+            "ill": lambda cx, cy, cw, ch: draw_illustration_tanker(canvas, WIDTH, HEIGHT, cx, cy, cw, ch),
+            "headline": "US DISABLES SHIP IN GULF",
+            "body": "US disabled Pacific Archer in Gulf; crew safe.",
+            "why": "WHY: HORMUZ TENSIONS RISE",
+            "source": "SRC: CENTCOM / REUTERS"
+        },
+        {
+            "x": 350, "w": 324, "banner_color": NAVY,
+            "banner": "H2 - NORTH AMERICA - CLAIM",
+            "ill": lambda cx, cy, cw, ch: draw_illustration_server(canvas, WIDTH, HEIGHT, cx, cy, cw, ch),
+            "headline": "USAF CLOUD BREACHED",
+            "body": "USAF Cloud One breached; theft unconfirmed.",
+            "why": "WHY: EXPOSES MIL LOGISTICS",
+            "source": "SRC: REUTERS EXCLUSIVE"
+        },
+        {
+            "x": 688, "w": 324, "banner_color": GREEN,
+            "banner": "H3 - OCEANIA - OFFICIAL",
+            "ill": lambda cx, cy, cw, ch: draw_illustration_parliament(canvas, WIDTH, HEIGHT, cx, cy, cw, ch),
+            "headline": "NZ ELECTION: 65 / 130",
+            "body": "Centre-right wins 65 seats, one short of majority.",
+            "why": "WHY: KINGMAKER DECIDES GOVT",
+            "source": "SRC: AP / REUTERS"
+        }
     ]
 
-    col_w = 648
-    for idx, (header, text) in enumerate(mids_data):
-        c_col = idx % 3
-        c_row = idx // 3
-        cx = 24 + c_col * 672
-        cy = 996 + c_row * 96
-        draw.rectangle([cx, cy, cx + col_w, cy + 88], fill=WHITE)
-        draw.text((cx + 12, cy + 8), header, font=fonts['sans_20'], fill=RED)
-        draw_wrapped_text(draw, text, cx + 12, cy + 34, fonts['serif_26'], BLACK, col_w - 24, line_spacing=2)
+    for h in heroes:
+        cx, cw = h["x"], h["w"]
+        cy = 164
+        ch = 280
+        draw_rect(canvas, WIDTH, HEIGHT, cx, cy, cx+cw, cy+ch, WHITE)
+        
+        cur_y = cy
+        draw_rect(canvas, WIDTH, HEIGHT, cx, cur_y, cx+cw, cur_y+22, h["banner_color"])
+        draw_5x7_text(canvas, WIDTH, HEIGHT, h["banner"], cx+6, cur_y+5, font_5x7, scale=2, spacing=0, color=WHITE, bold=False)
+        cur_y += 22
+        
+        h["ill"](cx+6, cur_y+4, cw-12, 60)
+        cur_y += 68
+        
+        h_h = draw_wrapped_serif(canvas, WIDTH, HEIGHT, h["headline"], cx+6, cur_y, serif_display, BLACK, cw-12, scale=1, spacing=1, line_spacing=2, font_height=26)
+        cur_y += h_h + 4
+        
+        b_h = draw_wrapped_serif(canvas, WIDTH, HEIGHT, h["body"], cx+6, cur_y, serif_body, BLACK, cw-12, scale=1, spacing=1, line_spacing=2, font_height=18)
+        cur_y += b_h + 4
+        
+        draw_5x7_text(canvas, WIDTH, HEIGHT, h["why"], cx+6, cur_y, font_5x7, scale=2, spacing=0, color=NAVY, bold=False)
+        cur_y += 16
+        
+        draw_5x7_text(canvas, WIDTH, HEIGHT, h["source"], cx+6, cur_y, font_5x7, scale=2, spacing=0, color=GRAY, bold=False)
 
-    # Divider
-    draw.rectangle([24, 1492, WIDTH-24, 1500], fill=BLACK)
+    # Divider line around y 448
+    draw_line(canvas, WIDTH, HEIGHT, 12, 448, WIDTH-12, 448, BLACK, thickness=2)
 
-    # 7. Bottom Section
-    # Day in Numbers Box (x: 24 to 672, y: 1510 to 1760)
-    draw.rectangle([24, 1510, 672, 1760], fill=NAVY)
-    draw.text((40, 1528), "THE DAY IN NUMBERS", font=fonts['sans_22'], fill=WHITE)
-    nums_text = "- 65 of 130 (NZ seats)\n- +4.2% (China CSI 300)\n- 155 drones (Russia strike)\n- EUR556bn (German budget)\n- 16 hunger hotspots\n- $9.7bn (Black Friday online)"
-    draw.text((40, 1568), nums_text, font=fonts['sans_20'], fill=WHITE)
+    # Mids header y 452 to 478
+    draw_rect(canvas, WIDTH, HEIGHT, 12, 452, WIDTH-12, 478, LIGHT_GRAY)
+    draw_5x7_text(canvas, WIDTH, HEIGHT, "MAJOR STORIES & MARKETS (ITEMS 4 TO 16)", 20, 458, font_5x7, scale=2, spacing=0, color=BLACK, bold=False)
 
-    # Date Check Box (x: 24 to 672, y: 1776 to 1965)
-    draw.rectangle([24, 1776, 672, 1965], fill=(255, 235, 235))
-    draw.rectangle([24, 1776, 672, 1820], fill=RED)
-    draw.text((36, 1790), "DATE CHECK: EXCLUDED & NOT YET", font=fonts['sans_20'], fill=WHITE)
-    date_text = "EXCLUDED (Thu 26): EU summit collapse, US storm outages, ECB pick, Kuwait drone, Jazan, Gaza Abu Nada, Congo Ebola, Kiir emergency.\nNOT YET: Taiwan Sat 28, Spain Sun 29."
-    draw_wrapped_text(draw, date_text, 36, 1830, fonts['sans_20'], BLACK, 612, line_spacing=3)
+    mids_data = [
+        ("4. EAST ASIA - CHINA STOCKS", "CSI 300 best day (+4.2%) after State Council pledge."),
+        ("5. EUROPE - RUSSIA DRONES", "155 launched, 110 downed, power out in 6 regions."),
+        ("6. EUROPE - GERMANY BUDGET", "EUR556bn for 2027 passes (317-260 vote)."),
+        ("7. AFRICA - KENYA CULT", "Pastor Paul Mackenzie guilty in 123 deaths."),
+        ("8. N.AMERICA - CANADA BILL 21", "Court upholds public servant symbols ban."),
+        ("9. WORLD - UN HUNGER", "16 hotspots face worsening famine risk."),
+        ("10. M.EAST - HORMUZ CLAIM", "IRGC navy claims tanker hit unauthorised route."),
+        ("11. ASIA - SKATING RECORD", "Malinin skates 114.81 short programme at NHK."),
+        ("12. SE ASIA - INDONESIA MINE", "Search for 14 trapped miners called off."),
+        ("13. M.EAST - GAZA CLINIC", "MSF clinic hit, 2 staff killed in strike."),
+        ("14. N.AMERICA - WALL ST", "S&P 500 caps best week in 19 months (+1.6%)."),
+        ("15. LATIN AM - BRAZIL JOBLESS", "Unemployment matches record low at 5.1%."),
+        ("16. S.ASIA - INDIA PARLIAMENT", "Cabinet backs 50% larger Lok Sabha.")
+    ]
 
-    # Also On (17-36) (x: 696 to 2024, y: 1510 to 1960) in 2 columns
-    draw.rectangle([696, 1510, 2024, 1960], fill=WHITE)
-    draw.rectangle([696, 1510, 2024, 1556], fill=LIGHT_GRAY)
-    draw.text((712, 1524), "ALSO ON FRIDAY 27 NOVEMBER 2026 (ITEMS 17 TO 36)", font=fonts['sans_22'], fill=BLACK)
+    col_w = 324
+    rows = []
+    for i in range(0, len(mids_data), 3):
+        rows.append(mids_data[i:i+3])
+
+    cur_y = 482
+    for row_items in rows:
+        row_h = 56
+        for c_col, (header, text) in enumerate(row_items):
+            cx = 12 + c_col * 338
+            draw_rect(canvas, WIDTH, HEIGHT, cx, cur_y, cx + col_w, cur_y + row_h, WHITE)
+            draw_5x7_text(canvas, WIDTH, HEIGHT, header, cx + 6, cur_y + 4, font_5x7, scale=2, spacing=0, color=RED, bold=False)
+            
+            body_lines = wrap_text_5x7(text, col_w - 12, scale=2, spacing=0, font_5x7=font_5x7)
+            body_y = cur_y + 20
+            for line in body_lines[:2]:
+                draw_5x7_text(canvas, WIDTH, HEIGHT, line, cx + 6, body_y, font_5x7, scale=2, spacing=0, color=BLACK, bold=False)
+                body_y += 16
+        
+        cur_y += row_h
+
+    mids_end_y = 766
+    draw_line(canvas, WIDTH, HEIGHT, 12, mids_end_y, WIDTH-12, mids_end_y, BLACK, thickness=2)
+
+    # 8. Bottom Section (y: 770 to 996)
+    bottom_start_y = 770
+
+    # Day in Numbers Box (x: 12 to 336, y: 770 to 884)
+    nums_box_y1 = 770
+    nums_box_y2 = 884
+    draw_rect(canvas, WIDTH, HEIGHT, 12, nums_box_y1, 336, nums_box_y2, NAVY)
+    draw_5x7_text(canvas, WIDTH, HEIGHT, "THE DAY IN NUMBERS", 20, nums_box_y1 + 8, font_5x7, scale=2, spacing=0, color=WHITE, bold=False)
+    nums_text = "65 SEATS NZ | +4.2% CSI 300\n155 DRONES | EUR556BN\n16 HUNGER | $9.7B FRIDAY"
+    draw_wrapped_5x7(canvas, WIDTH, HEIGHT, nums_text, 20, nums_box_y1 + 30, font_5x7, WHITE, 308, scale=2, spacing=0, line_spacing=4, bold=False)
+
+    # Date Check Box (x: 12 to 336, y: 890 to 996)
+    date_box_y1 = 890
+    date_box_y2 = 996
+    draw_rect(canvas, WIDTH, HEIGHT, 12, date_box_y1, 336, date_box_y2, (255, 235, 235))
+    draw_rect(canvas, WIDTH, HEIGHT, 12, date_box_y1, 336, date_box_y1 + 22, RED)
+    draw_5x7_text(canvas, WIDTH, HEIGHT, "DATE CHECK: EXCLUDED", 18, date_box_y1 + 4, font_5x7, scale=2, spacing=0, color=WHITE, bold=False)
+    date_text = "EXCL: EU SUMMIT, STORM, ECB, KUWAIT, JAZAN, GAZA.\nPENDING: TAIWAN, SPAIN."
+    draw_wrapped_5x7(canvas, WIDTH, HEIGHT, date_text, 18, date_box_y1 + 28, font_5x7, BLACK, 308, scale=2, spacing=0, line_spacing=4, bold=False)
+
+    # Also On (17-36) (x: 350 to 1012, y: 770 to 996) in 2 columns
+    also_on_y1 = 770
+    also_on_y2 = 996
+    draw_rect(canvas, WIDTH, HEIGHT, 350, also_on_y1, 1012, also_on_y2, WHITE)
+    draw_rect(canvas, WIDTH, HEIGHT, 350, also_on_y1, 1012, also_on_y1 + 24, LIGHT_GRAY)
+    draw_5x7_text(canvas, WIDTH, HEIGHT, "ALSO ON FRIDAY 27 NOV 2026 (17-36)", 360, also_on_y1 + 4, font_5x7, scale=2, spacing=0, color=BLACK, bold=False)
 
     also_on_items = [
-        "17. LATIN AMERICA - Mexico protests US tip line",
-        "18. EUROPE - UK benefits sites down, payments OK",
-        "19. SOUTH ASIA - Delhi police rescue 164 from fraud",
-        "20. ASIA - Brands shift $254M orders from Bangladesh",
-        "21. ASIA - Myanmar junta refuses ICJ genocide orders",
-        "22. LATIN AMERICA - Lula names Trabuco finance minister",
-        "23. EUROPE - Spain ends campaign for Sunday vote",
-        "24. WORLD - Black Friday online sales hit $9.7B",
-        "25. WORLD - Brent crude ~$97.71, weekly gain",
-        "26. TECH - Musk plans 1M satellites for data centres",
-        "27. TECH - US chip curbs threaten Chinese AI",
-        "28. ASIA-PACIFIC - CPTPP opens talks with UAE, Indonesia",
-        "29. AFRICA - Militants kill 13 soldiers in Niger",
-        "30. AFRICA - Gunmen kill 17 villagers in Nigeria",
-        "31. N. AMERICA - Trump tells Putin back off, G20 welcome",
-        "32. MIDDLE EAST - Iraq cracks down on militias",
-        "33. SOUTH ASIA - Karachi building toll 8, man rescued",
-        "34. EUROPE - 8 dead on migrant boat off Canaries",
-        "35. ASIA - India & UAE fast-track defence systems",
-        "36. AFRICA - Morocco tourism to invest $222m in '27"
+        "17. LATIN AM - Mexico protests",
+        "18. EUROPE - UK benefits down",
+        "19. S.ASIA - Delhi rescues 164",
+        "20. ASIA - Orders shift $254M",
+        "21. ASIA - Myanmar skips ICJ",
+        "22. LAT AM - Lula names chief",
+        "23. EUR - Spain vote Sunday",
+        "24. WLD - Black Friday $9.7B",
+        "25. WLD - Brent crude $97",
+        "26. TECH - Musk 1M satellites",
+        "27. TECH - US chip curbs AI",
+        "28. ASIA - CPTPP talks UAE",
+        "29. AFRICA - Niger kills 13",
+        "30. AFRICA - Nigeria kills 17",
+        "31. N.AM - Trump warns Putin",
+        "32. M.EAST - Iraq militias",
+        "33. S.ASIA - Karachi toll 8",
+        "34. EUROPE - 8 dead Canaries",
+        "35. ASIA - India UAE defence",
+        "36. AFRICA - Morocco $222M"
     ]
 
     col1_items = also_on_items[:10]
     col2_items = also_on_items[10:]
 
     for i, item in enumerate(col1_items):
-        draw.text((712, 1572 + i * 38), item, font=fonts['sans_20'], fill=BLACK)
+        draw_5x7_text(canvas, WIDTH, HEIGHT, item, 360, also_on_y1 + 30 + i * 20, font_5x7, scale=2, spacing=0, color=BLACK, bold=False)
     for i, item in enumerate(col2_items):
-        draw.text((1368, 1572 + i * 38), item, font=fonts['sans_20'], fill=BLACK)
+        draw_5x7_text(canvas, WIDTH, HEIGHT, item, 688, also_on_y1 + 30 + i * 20, font_5x7, scale=2, spacing=0, color=BLACK, bold=False)
 
-    # 8. Footer (y: 1968 to 2048)
-    draw.rectangle([0, 1968, WIDTH, HEIGHT], fill=NAVY)
-    footer_text = "STATUS: OFFICIAL | REPORTED | ON RECORD | CLAIM"
-    draw.text((24, 1992), footer_text, font=fonts['sans_20'], fill=WHITE)
-    signoff = "36 stories: 27 Nov 2026. Drawn art."
-    signoff_w = fonts['sans_20'].getlength(signoff) if hasattr(fonts['sans_20'], 'getlength') else 200
-    draw.text((WIDTH - 24 - signoff_w, 1992), signoff, font=fonts['sans_20'], fill=WHITE)
+    # 9. Footer (y: 996 to 1024)
+    draw_rect(canvas, WIDTH, HEIGHT, 0, 996, WIDTH, 1024, NAVY)
+    footer_text = "STATUS: OFF | REP | REC | CLAIM"
+    draw_5x7_text(canvas, WIDTH, HEIGHT, footer_text, 12, 1004, font_5x7, scale=2, spacing=0, color=WHITE, bold=False)
+    signoff = "36 STORIES | 27 NOV 2026"
+    signoff_w = measure_5x7_width(signoff, scale=2, spacing=0, font_5x7=font_5x7)
+    draw_5x7_text(canvas, WIDTH, HEIGHT, signoff, WIDTH - 12 - signoff_w, 1004, font_5x7, scale=2, spacing=0, color=WHITE, bold=False)
 
-    # Downsample to 1024x1024 with LANCZOS
-    img_1024 = img.resize((1024, 1024), Image.Resampling.LANCZOS)
-    img_1024.save("out.png")
-    
-    # 400px version
-    img_400 = img.resize((400, 400), Image.Resampling.LANCZOS)
-    img_400.save("out_400.png")
-
-    # Crop checks as requested
-    # 1. Crop top-right header (x 1380 to 2048, y 0 to 64) at 4x
-    crop_tr = img.crop((1380, 0, 2048, 64))
-    crop_tr.resize((crop_tr.width * 4, crop_tr.height * 4), Image.Resampling.NEAREST).save("crop_topright_4x.png")
-
-    # 2. Crop DATE CHECK box at 3x
-    crop_dc = img.crop((24, 1776, 672, 1965))
-    crop_dc.resize((crop_dc.width * 3, crop_dc.height * 3), Image.Resampling.NEAREST).save("crop_datecheck_3x.png")
-
-    # 3. Crop mids headline "China Stocks +4.2%: CSI 300" at 4x
-    crop_mids = img.crop((24, 990, 672, 1100))
-    crop_mids.resize((crop_mids.width * 4, crop_mids.height * 4), Image.Resampling.NEAREST).save("crop_mids_4x.png")
-
-    # 4. Crop item 5 at 3x
-    crop_i5 = img.crop((696, 996, 1344, 1084))
-    crop_i5.resize((crop_i5.width * 3, crop_i5.height * 3), Image.Resampling.NEAREST).save("crop_item5_3x.png")
-
-    # 5. Crop item 6 at 3x
-    crop_i6 = img.crop((1368, 996, 2016, 1084))
-    crop_i6.resize((crop_i6.width * 3, crop_i6.height * 3), Image.Resampling.NEAREST).save("crop_item6_3x.png")
+    # Output path
+    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    out_path = os.path.join(output_dir, "out.png")
+    write_png(out_path, WIDTH, HEIGHT, canvas)
+    print("DONE")
 
 if __name__ == '__main__':
-    render_newspaper()
-    
-    with open("out.png", "rb") as f:
-        data = f.read()
-    h1 = hashlib.sha256(data).hexdigest()
-    size = len(data)
-    print(f"OUT_SHA256: {h1}")
-    print(f"OUT_BYTES: {size}")
+    render()
